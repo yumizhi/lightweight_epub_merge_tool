@@ -16,7 +16,6 @@ const WorkspaceDetails = forwardRef<HTMLDivElement, { w: Workspace; copy: Copy }
     <motion.div
       ref={ref}
       className={`workspace-detail ${settings ? "settings-column" : "details-column"}`}
-      data-detail={w.mode}
       inert={!present}
       aria-hidden={!present || undefined}
       layout={reduced ? false : "position"}
@@ -41,7 +40,7 @@ export function WorkspaceStage({ w, copy }: { w: Workspace; copy: Copy }) {
   const compact = w.mode === "split" || !w.books.length;
   const columns = w.mode === "merge" && w.books.length > 0;
   return (
-    <TabsContent forceMount value={w.mode} className="workspace-content" data-workspace={w.mode}>
+    <TabsContent forceMount value={w.mode} className="workspace-content">
       <motion.div className={`workspace-stage${compact ? " compact-stage" : ""}`} layout={!reduced} style={{ originY: 0 }}>
         <motion.div className={`workspace-grid${columns ? " merge-columns" : " single-workspace"}${w.mode === "split" ? " split-workspace" : ""}`} layout={reduced ? false : "position"} style={{ originY: 0 }}>
           <SourcePicker w={w} copy={copy} />

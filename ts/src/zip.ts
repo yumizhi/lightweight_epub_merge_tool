@@ -1,6 +1,12 @@
-import { unzipSync, Zip, ZipDeflate, ZipPassThrough } from "fflate";
+import { deflateSync, unzipSync, Zip, ZipPassThrough } from "fflate";
 
 export type ZipLevel = 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9;
+
+export type ZipSink = (chunks: Uint8Array<ArrayBuffer>[]) => Promise<void>;
+
+export function resourceCompression(mediaType: string): ZipLevel {
+  return /^(?:image\/(?:png|jpeg|gif|webp|avif)|font\/woff2)$/i.test(mediaType) ? 0 : 6;
+}
 
 export interface ZipEntry {
   name: string;
@@ -19,28 +25,52 @@ export function readZip(
   return new Map(Object.entries(raw));
 }
 
+// Each entry arrives as a complete buffer. Using one-shot Deflate keeps fflate's
+// directory metadata from retaining a streaming compressor per finished member.
+class DeflatedEntry extends ZipPassThrough {
+  compression = 8;
+
+  constructor(name: string, private readonly level: ZipLevel) {
+    super(name);
+  }
+
+  process(data: Uint8Array<ArrayBuffer>, final: boolean) {
+    this.ondata(null, deflateSync(data, { level: this.level }), final);
+  }
+}
+
 // Entries are compressed as they arrive. Only output chunks and the current
 // uncompressed member remain live; this is not compressed-data pass-through.
 export function createZipOutput() {
   const chunks: Uint8Array<ArrayBuffer>[] = [];
+  let writtenBytes = 0;
   let error: Error | null = null;
   const zip = new Zip((failure, chunk) => {
     if (failure) error = failure;
-    else chunks.push(chunk as Uint8Array<ArrayBuffer>);
+    else {
+      writtenBytes += chunk.byteLength;
+      if (writtenBytes > 0xffffffff) error = new Error("Output exceeds the ZIP size limit");
+      else chunks.push(chunk as Uint8Array<ArrayBuffer>);
+    }
   });
   const names = new Set<string>();
   return {
     add(entry: ZipEntry) {
       if (names.has(entry.name))
         throw new Error(`Duplicate ZIP entry: ${entry.name}`);
+      if (names.size >= 0xffff || entry.data.byteLength > 0xffffffff)
+        throw new Error("Output exceeds the ZIP entry limit");
       names.add(entry.name);
       const stream =
         entry.level === 0
           ? new ZipPassThrough(entry.name)
-          : new ZipDeflate(entry.name, { level: entry.level ?? 6 });
+          : new DeflatedEntry(entry.name, entry.level ?? 6);
       zip.add(stream);
       stream.push(entry.data, true);
       if (error) throw error;
+    },
+    drain() {
+      return chunks.splice(0);
     },
     finish() {
       zip.end();
@@ -64,17 +94,6 @@ export function writeZip(entries: Iterable<ZipEntry>): Uint8Array {
   const writer = createZipOutput();
   for (const entry of entries) writer.add(entry);
   return joinChunks(writer.finish());
-}
-
-export function zipNames(data: Uint8Array): Set<string> {
-  const names = new Set<string>();
-  unzipSync(data, {
-    filter: (entry) => {
-      names.add(entry.name);
-      return false;
-    },
-  });
-  return names;
 }
 
 export async function archiveFiles(

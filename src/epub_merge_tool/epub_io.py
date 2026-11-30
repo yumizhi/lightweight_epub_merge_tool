@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import hashlib
+from contextlib import contextmanager
+from tempfile import NamedTemporaryFile
 import uuid
 from datetime import datetime, timezone
 from urllib.parse import quote
@@ -11,9 +13,10 @@ from pathlib import Path, PurePosixPath
 from typing import Iterable
 import xml.etree.ElementTree as ET
 
-from .errors import InvalidEpubError, ManifestError
-from .models import ManifestItem, SourceBook, TocEntry
+from .errors import InvalidEpubError
+from .models import BookSummary, ManifestItem, SourceBook, TocEntry
 from .resources import resolve_path
+from .merge_record import MERGE_MANIFEST_PATH, require_manifest
 
 
 OPF_NS = "http://www.idpf.org/2007/opf"
@@ -21,7 +24,6 @@ DC_NS = "http://purl.org/dc/elements/1.1/"
 CONTAINER_NS = "urn:oasis:names:tc:opendocument:xmlns:container"
 XHTML_NS = "http://www.w3.org/1999/xhtml"
 EPUB_MIMETYPE = "application/epub+zip"
-MERGE_MANIFEST_PATH = "META-INF/epub-merge-tool.json"
 NS = {"opf": OPF_NS, "dc": DC_NS, "c": CONTAINER_NS, "xhtml": XHTML_NS}
 
 ET.register_namespace("", OPF_NS)
@@ -49,70 +51,80 @@ def read_source_book(path: Path) -> SourceBook:
     path = Path(path).expanduser()
     if not path.exists():
         raise InvalidEpubError(f"Input file not found: {path}")
+    with zipfile.ZipFile(path) as archive:
+        summary = read_book_summary(path, archive)
+        data = {
+            item.href: _read_member(archive, _join_opf(summary.opf_dir, item.href), summary.basename)
+            for item in summary.manifest_items
+        }
+    return SourceBook(**vars(summary), sha256=sha256_file(path), item_data=data)
+
+
+def read_book_summary(path: Path, zf: zipfile.ZipFile) -> BookSummary:
     basename = safe_basename(path)
-    try:
-        with zipfile.ZipFile(path, "r") as zf:
-            if "META-INF/encryption.xml" in zf.namelist():
-                raise InvalidEpubError(f"{basename}: encrypted or obfuscated resources are not supported")
-            opf_path = _read_opf_path(zf)
-            opf_dir = str(PurePosixPath(opf_path).parent)
-            if opf_dir == ".":
-                opf_dir = ""
-            opf_root = _parse_xml(zf.read(opf_path), f"{basename}:{opf_path}")
-            manifest = _required(opf_root.find("opf:manifest", NS), f"{basename}: missing manifest")
-            spine = _required(opf_root.find("opf:spine", NS), f"{basename}: missing spine")
+    if "META-INF/encryption.xml" in zf.NameToInfo:
+        raise InvalidEpubError(f"{basename}: encrypted or obfuscated resources are not supported")
+    opf_path = _read_opf_path(zf)
+    opf_dir = str(PurePosixPath(opf_path).parent)
+    if opf_dir == ".":
+        opf_dir = ""
+    opf_root = _parse_xml(_read_member(zf, opf_path, basename), f"{basename}:{opf_path}")
+    manifest = _required(opf_root.find("opf:manifest", NS), f"{basename}: missing manifest")
+    spine = _required(opf_root.find("opf:spine", NS), f"{basename}: missing spine")
 
-            if (any(node.get("property") == "rendition:layout" and _text(node) == "pre-paginated" for node in opf_root.findall(".//opf:meta", NS))
-                    or any("rendition:layout-pre-paginated" in (node.get("properties") or "").split() for node in spine.findall("opf:itemref", NS))):
-                raise InvalidEpubError(f"{basename}: fixed-layout EPUBs are not supported")
-            if any(node.get("media-overlay") for node in manifest.findall("opf:item", NS)):
-                raise InvalidEpubError(f"{basename}: EPUB media overlays are not supported")
-            title = _text(opf_root.find(".//dc:title", NS)) or path.stem
-            language = _text(opf_root.find(".//dc:language", NS)) or "en"
-            creators = tuple(
-                text for node in opf_root.findall(".//dc:creator", NS) if (text := _text(node))
-            )
+    if (any(node.get("property") == "rendition:layout" and _text(node) == "pre-paginated" for node in opf_root.findall(".//opf:meta", NS))
+            or any("rendition:layout-pre-paginated" in (node.get("properties") or "").split() for node in spine.findall("opf:itemref", NS))):
+        raise InvalidEpubError(f"{basename}: fixed-layout EPUBs are not supported")
+    if any(node.get("media-overlay") for node in manifest.findall("opf:item", NS)):
+        raise InvalidEpubError(f"{basename}: EPUB media overlays are not supported")
+    title = _text(opf_root.find(".//dc:title", NS)) or path.stem
+    language = _text(opf_root.find(".//dc:language", NS)) or "en"
+    creators = tuple(
+        text for node in opf_root.findall(".//dc:creator", NS) if (text := _text(node))
+    )
 
-            items: list[ManifestItem] = []
-            item_data: dict[str, bytes] = {}
-            id_to_item: dict[str, ManifestItem] = {}
-            for idx, node in enumerate(manifest.findall("opf:item", NS)):
-                item_id = node.get("id") or f"item{idx}"
-                href = _required_attr(node, "href", f"{basename}: manifest item missing href")
-                media_type = node.get("media-type") or mimetypes.guess_type(href)[0]
-                if not media_type:
-                    raise InvalidEpubError(f"{basename}: manifest item {href!r} missing media-type")
-                properties = tuple((node.get("properties") or "").split())
-                item = ManifestItem(item_id, href, media_type, properties)
-                items.append(item)
-                id_to_item[item_id] = item
-                item_data[href] = _read_member(zf, _join_opf(opf_dir, href), basename)
+    items: list[ManifestItem] = []
+    id_to_item: dict[str, ManifestItem] = {}
+    for idx, node in enumerate(manifest.findall("opf:item", NS)):
+        item_id = node.get("id") or f"item{idx}"
+        href = _required_attr(node, "href", f"{basename}: manifest item missing href")
+        media_type = node.get("media-type") or mimetypes.guess_type(href)[0]
+        if not media_type:
+            raise InvalidEpubError(f"{basename}: manifest item {href!r} missing media-type")
+        properties = tuple((node.get("properties") or "").split())
+        item = ManifestItem(item_id, href, media_type, properties)
+        if item_id in id_to_item:
+            raise InvalidEpubError(f"{basename}: duplicate manifest IDs")
+        items.append(item)
+        id_to_item[item_id] = item
+        if _join_opf(opf_dir, href) not in zf.NameToInfo:
+            raise InvalidEpubError(f"{basename}: missing resource {href}")
 
-            spine_ids: list[str] = []
-            for node in spine.findall("opf:itemref", NS):
-                idref = _required_attr(node, "idref", f"{basename}: spine item missing idref")
-                if idref not in id_to_item:
-                    raise InvalidEpubError(f"{basename}: spine references missing manifest id {idref!r}")
-                spine_ids.append(idref)
-            if not spine_ids:
-                raise InvalidEpubError(f"{basename}: spine is empty")
+    spine_ids: list[str] = []
+    for node in spine.findall("opf:itemref", NS):
+        idref = _required_attr(node, "idref", f"{basename}: spine item missing idref")
+        if idref not in id_to_item:
+            raise InvalidEpubError(f"{basename}: spine references missing manifest id {idref!r}")
+        spine_ids.append(idref)
+    if not spine_ids:
+        raise InvalidEpubError(f"{basename}: spine is empty")
 
-            cover_meta = opf_root.find(".//opf:meta[@name='cover']", NS)
-            if cover_meta is not None:
-                cover_id = cover_meta.get("content")
-                items = [ManifestItem(item.item_id, item.href, item.media_type, (*item.properties, "cover-image")) if item.item_id == cover_id and "cover-image" not in item.properties else item for item in items]
-            identifier_id = opf_root.get("unique-identifier")
-            identifier = next((node for node in opf_root.findall(".//dc:identifier", NS) if node.get("id") == identifier_id), opf_root.find(".//dc:identifier", NS))
-            package_metadata = {key: _text(opf_root.find(f".//dc:{key}", NS)) for key in ["publisher", "description", "rights", "date"]}
-            package_metadata.update(identifier=_text(identifier), subjects=[_text(node) for node in opf_root.findall(".//dc:subject", NS)], pageProgressionDirection=spine.get("page-progression-direction"), spine=[{key: node.get(key) for key in ["linear", "properties"] if node.get(key)} for node in spine.findall("opf:itemref", NS)])
-            toc = _read_toc(zf, opf_dir, items, spine_ids, id_to_item, spine, basename)
-    except zipfile.BadZipFile as exc:
-        raise InvalidEpubError(f"Invalid EPUB zip: {path}") from exc
-
-    return SourceBook(
+    cover_meta = opf_root.find(".//opf:meta[@name='cover']", NS)
+    if cover_meta is not None:
+        cover_id = cover_meta.get("content")
+        cover = id_to_item.get(cover_id)
+        if cover and "cover-image" not in cover.properties:
+            updated = ManifestItem(cover.item_id, cover.href, cover.media_type, (*cover.properties, "cover-image"))
+            items[items.index(cover)] = updated
+            id_to_item[cover.item_id] = updated
+    identifier_id = opf_root.get("unique-identifier")
+    identifier = next((node for node in opf_root.findall(".//dc:identifier", NS) if node.get("id") == identifier_id), opf_root.find(".//dc:identifier", NS))
+    package_metadata = {key: _text(opf_root.find(f".//dc:{key}", NS)) for key in ["publisher", "description", "rights", "date"]}
+    package_metadata.update(identifier=_text(identifier), subjects=[text for node in opf_root.findall(".//dc:subject", NS) if (text := _text(node))], pageProgressionDirection=spine.get("page-progression-direction"), spine=[{key: node.get(key) for key in ["linear", "properties"] if node.get(key)} for node in spine.findall("opf:itemref", NS)])
+    toc = _read_toc(zf, opf_dir, items, spine_ids, id_to_item, spine, basename)
+    return BookSummary(
         path=path,
         basename=basename,
-        sha256=sha256_file(path),
         opf_path=opf_path,
         opf_dir=opf_dir,
         title=title,
@@ -121,9 +133,27 @@ def read_source_book(path: Path) -> SourceBook:
         manifest_items=tuple(items),
         spine_ids=tuple(spine_ids),
         toc=tuple(toc),
-        item_data=item_data,
         package_metadata=package_metadata,
+        items_by_id=id_to_item,
     )
+
+
+@contextmanager
+def atomic_output(path: Path):
+    with NamedTemporaryFile(dir=path.parent, prefix=".epub-toolkit-", delete=False) as temporary:
+        pending = Path(temporary.name)
+    try:
+        yield pending
+        pending.replace(path)
+    finally:
+        pending.unlink(missing_ok=True)
+
+
+_STORED_RESOURCES = {"image/png", "image/jpeg", "image/gif", "image/webp", "image/avif", "font/woff2"}
+
+
+def resource_compression(media_type: str) -> int:
+    return zipfile.ZIP_STORED if media_type.lower() in _STORED_RESOURCES else zipfile.ZIP_DEFLATED
 
 
 def write_epub_container(zf: zipfile.ZipFile, opf_path: str = "OEBPS/content.opf") -> None:
@@ -227,20 +257,6 @@ def build_opf(
     return ET.tostring(pkg, encoding="utf-8", xml_declaration=True)
 
 
-def require_manifest(data: bytes) -> dict:
-    import json
-
-    try:
-        manifest = json.loads(data)
-    except json.JSONDecodeError as exc:
-        raise ManifestError("invalid epub-merge-tool manifest JSON") from exc
-    if manifest.get("schema") != "epub-merge-tool/v1":
-        raise ManifestError("unsupported epub-merge-tool manifest schema")
-    if not isinstance(manifest.get("sources"), list) or not manifest["sources"]:
-        raise ManifestError("merge record has no source volumes")
-    return manifest
-
-
 def _read_opf_path(zf: zipfile.ZipFile) -> str:
     try:
         root = _parse_xml(zf.read("META-INF/container.xml"), "META-INF/container.xml")
@@ -293,7 +309,7 @@ def _parse_nav(data: bytes, basename: str) -> list[TocEntry]:
     root = _parse_xml(data, f"{basename}:nav")
     toc_node = None
     for node in root.iter():
-        if _local_name(node.tag) == "nav" and "toc" in (node.get(f"{{http://www.idpf.org/2007/ops}}type") or node.get("epub:type") or node.get("type") or ""):
+        if _local_name(node.tag) == "nav" and "toc" in (node.get(f"{{http://www.idpf.org/2007/ops}}type") or node.get("type") or "").split():
             toc_node = node
             break
     if toc_node is None:

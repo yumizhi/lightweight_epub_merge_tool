@@ -132,13 +132,33 @@ function srcsetReferences(
   value: string,
   rewrite: (href: string) => string,
 ): string {
-  // A data URL can contain commas. Its URL ends at whitespace, while ordinary
-  // candidates may also end at a comma. Descriptors are left untouched.
-  return value.replace(
-    /(^|,\s*)(data:[^\s]+|[^\s,]+)([^,]*)/gi,
-    (_, start, href, descriptor) => start + rewrite(href) + descriptor,
-  );
+  const whitespace = /[\t\n\f\r ]/;
+  let output = "";
+  let from = 0;
+  let cursor = 0;
+  while (cursor < value.length) {
+    while (cursor < value.length && (whitespace.test(value[cursor]) || value[cursor] === ",")) cursor++;
+    const start = cursor;
+    while (cursor < value.length && !whitespace.test(value[cursor])) cursor++;
+    let end = cursor;
+    while (end > start && value[end - 1] === ",") end--;
+    if (end > start) {
+      output += value.slice(from, start) + rewrite(value.slice(start, end));
+      from = end;
+    }
+    if (end !== cursor) continue;
+    // Commas inside a parenthesized descriptor do not start a new candidate.
+    let parenthesized = false;
+    while (cursor < value.length) {
+      const char = value[cursor++];
+      if (char === "(") parenthesized = true;
+      if (char === ")") parenthesized = false;
+      if (char === "," && !parenthesized) break;
+    }
+  }
+  return output + value.slice(from);
 }
+
 // Keep markup and unchanged bytes. Only actual attributes are visited, including
 // > inside quotes; scripts, comments and CDATA are consumed as complete tokens.
 export function rewriteReferences(

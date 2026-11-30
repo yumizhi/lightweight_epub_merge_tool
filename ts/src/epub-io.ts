@@ -1,7 +1,8 @@
 import { builder, localKey, parseXml } from "./xml.js";
-import { InvalidEpubError, ManifestError } from "./errors.js";
+import { InvalidEpubError } from "./errors.js";
 import type {
   InputFile,
+  BookSummary,
   PackageMetadata,
   ManifestItem,
   SourceBook,
@@ -14,37 +15,63 @@ import {
   safeBasename,
   sha256,
   textValue,
-  utf8Decode,
   utf8Encode,
 } from "./utils.js";
 import { resolvePath, encodePath } from "./resources.js";
 import { relPosix } from "./utils.js";
-import { zipNames, readZip, type ZipEntry } from "./zip.js";
+import type { ZipEntry } from "./zip.js";
+import { openZip, type ZipReader } from "./zip-reader.js";
+import { tocDepth } from "./toc.js";
 
 export const EPUB_MIMETYPE = "application/epub+zip";
-export const MERGE_MANIFEST_PATH = "META-INF/epub-merge-tool.json";
+export { MERGE_MANIFEST_PATH, requireMergeManifest } from "./merge-record.js";
 
 export function readSourceBook(input: InputFile): SourceBook {
-  return parseBook(input, false);
+  const archive = openZip(input.data);
+  const { itemsById: _, ...summary } = readSummary(input.name, archive);
+  const itemData = new Map(summary.manifestItems.map((item) => [
+    item.href,
+    archive.get(resolvePath(summary.opfDir, item.href))!,
+  ]));
+  return { ...summary, sha256: sha256(input.data), itemData };
 }
 
 export function readBookSummary(input: InputFile): SourceBook {
-  return parseBook(input, true);
+  const { itemsById: _, ...summary } = readSummary(input.name, openZip(input.data));
+  return { ...summary, sha256: "", itemData: new Map() };
 }
 
-function parseBook(input: InputFile, metadataOnly: boolean): SourceBook {
-  const basename = safeBasename(input.name);
-  // fflate's filter scans ZIP headers without inflating unrequested members.
-  const zip = metadataOnly
-    ? { get: (name: string) => readZip(input.data, new Set([name])).get(name) }
-    : readZip(input.data);
-  if (zip.get("META-INF/encryption.xml"))
+type Entry = Uint8Array | undefined;
+
+export function readSummary(name: string, archive: ZipReader<Entry>): BookSummary {
+  const parser = parseSummary(name, archive.index);
+  let step = parser.next();
+  while (!step.done) step = parser.next(archive.get(step.value));
+  return step.value;
+}
+
+export async function readSummaryAsync(
+  name: string,
+  archive: ZipReader<Promise<Entry>>,
+): Promise<BookSummary> {
+  const parser = parseSummary(name, archive.index);
+  let step = parser.next();
+  while (!step.done) step = parser.next(await archive.get(step.value));
+  return step.value;
+}
+
+function* parseSummary(
+  name: string,
+  entries: ReadonlyMap<string, unknown>,
+): Generator<string, BookSummary, Entry> {
+  const basename = safeBasename(name);
+  if (entries.has("META-INF/encryption.xml"))
     throw new InvalidEpubError(
       `${basename}: encrypted or obfuscated resources are not supported`,
     );
-  const opfPath = readOpfPath(zip);
+  const opfPath = readOpfPath(yield "META-INF/container.xml");
   const opfDir = dirnamePosix(opfPath);
-  const opfData = zip.get(opfPath);
+  const opfData = yield opfPath;
   if (!opfData)
     throw new InvalidEpubError(`${basename}: missing OPF ${opfPath}`);
   const opfRoot = rootObject(parseXml(opfData), "package");
@@ -150,21 +177,12 @@ function parseBook(input: InputFile, metadataOnly: boolean): SourceBook {
       };
     }),
   };
-  const names = metadataOnly ? zipNames(input.data) : undefined;
-  if (new Set(items.map((item) => item.id)).size !== items.length)
+  const itemById = new Map(items.map((item) => [item.id, item]));
+  if (itemById.size !== items.length)
     throw new InvalidEpubError(`${basename}: duplicate manifest IDs`);
   for (const item of items) {
-    if (names && !names.has(resolvePath(opfDir, item.href)))
+    if (!entries.has(resolvePath(opfDir, item.href)))
       throw new InvalidEpubError(`${basename}: missing resource ${item.href}`);
-  }
-  const itemById = new Map(items.map((item) => [item.id, item]));
-  const itemData = new Map<string, Uint8Array>();
-  for (const item of metadataOnly ? [] : items) {
-    const name = resolvePath(opfDir, item.href);
-    const data = zip.get(name);
-    if (!data)
-      throw new InvalidEpubError(`${basename}: missing zip member ${name}`);
-    itemData.set(item.href, data);
   }
 
   const spineIds = asArray(localKey(spineNode, "itemref")).map((node) => {
@@ -182,8 +200,7 @@ function parseBook(input: InputFile, metadataOnly: boolean): SourceBook {
   if (!spineIds.length)
     throw new InvalidEpubError(`${basename}: spine is empty`);
 
-  const toc = readToc(
-    zip,
+  const toc = yield* readToc(
     opfDir,
     basename,
     items,
@@ -194,16 +211,15 @@ function parseBook(input: InputFile, metadataOnly: boolean): SourceBook {
   return {
     version: stringAttr(opfRoot, "version") ?? "unknown",
     basename,
-    sha256: metadataOnly ? "" : sha256(input.data),
     opfPath,
     opfDir,
     title,
     language,
     creators,
     manifestItems: items,
+    itemsById: itemById,
     spineIds,
     toc,
-    itemData,
     packageMetadata,
   };
 }
@@ -309,24 +325,6 @@ export function buildOpf(
   );
 }
 
-export function buildVolumeNav(
-  title: string,
-  bookHref: string,
-  volumes: Array<{ title: string; href: string; entries: TocEntry[] }>,
-): Uint8Array {
-  const entries: TocEntry[] = [];
-  for (const volume of volumes) {
-    entries.push({ title: volume.title, href: volume.href });
-    entries.push(
-      ...volume.entries.map((entry) => ({
-        ...entry,
-        depth: (entry.depth ?? 0) + 1,
-      })),
-    );
-  }
-  return utf8Encode(navShell(title, bookHref, tocList(entries)));
-}
-
 export function buildFlatNav(
   title: string,
   bookHref: string,
@@ -339,7 +337,7 @@ function tocList(entries: TocEntry[]): string {
   let html = "",
     previous = 0;
   entries.forEach((entry, index) => {
-    const depth = Math.min(entry.depth ?? 0, index === 0 ? 0 : previous + 1);
+    const depth = tocDepth(entry, index === 0 ? 0 : previous + 1);
     if (index) {
       if (depth > previous) html += "<ol>";
       else html += "</li>" + "</ol></li>".repeat(previous - depth);
@@ -350,17 +348,6 @@ function tocList(entries: TocEntry[]): string {
     previous = depth;
   });
   return html + (entries.length ? "</li>" + "</ol></li>".repeat(previous) : "");
-}
-
-export function requireMergeManifest(
-  data: Uint8Array,
-): Record<string, unknown> {
-  const parsed = JSON.parse(utf8Decode(data)) as Record<string, unknown>;
-  if (parsed.schema !== "epub-merge-tool/v1")
-    throw new ManifestError("unsupported epub-merge-tool manifest schema");
-  if (!Array.isArray(parsed.sources) || !parsed.sources.length)
-    throw new ManifestError("merge record has no source volumes");
-  return parsed;
 }
 
 function navShell(title: string, href: string, nested: string): string {
@@ -376,8 +363,7 @@ function navShell(title: string, href: string, nested: string): string {
 `;
 }
 
-function readOpfPath(zip: Pick<Map<string, Uint8Array>, "get">): string {
-  const data = zip.get("META-INF/container.xml");
+function readOpfPath(data: Entry): string {
   if (!data) throw new InvalidEpubError("missing META-INF/container.xml");
   const container = rootObject(parseXml(data), "container");
   const rootfiles = objectOrThrow(
@@ -394,35 +380,23 @@ function readOpfPath(zip: Pick<Map<string, Uint8Array>, "get">): string {
   );
 }
 
-function readToc(
-  zip: Pick<Map<string, Uint8Array>, "get">,
+function* readToc(
   opfDir: string,
   basename: string,
   items: ManifestItem[],
   spineNode: Record<string, unknown>,
   spineIds: string[],
   itemById: Map<string, ManifestItem>,
-): TocEntry[] {
+): Generator<string, TocEntry[], Entry> {
   const nav = items.find((item) => item.properties.includes("nav"));
-  if (nav)
-    return relativeToc(
-      parseNav(
-        requiredZip(zip, resolvePath(opfDir, nav.href), basename),
-        basename,
-      ),
-      opfDir,
-      resolvePath(opfDir, nav.href),
-    );
-  const ncx = findNcx(items, spineNode);
-  if (ncx)
-    return relativeToc(
-      parseNcx(
-        requiredZip(zip, resolvePath(opfDir, ncx.href), basename),
-        basename,
-      ),
-      opfDir,
-      resolvePath(opfDir, ncx.href),
-    );
+  const item = nav ?? findNcx(items, spineNode);
+  if (item) {
+    const path = resolvePath(opfDir, item.href);
+    const data = yield path;
+    if (!data) throw new InvalidEpubError(`${basename}: missing zip member ${path}`);
+    const toc = nav ? parseNav(data, basename) : parseNcx(data, basename);
+    return relativeToc(toc, opfDir, path);
+  }
   return spineIds.map((id, idx) => ({
     title: `Chapter ${idx + 1}`,
     href: itemById.get(id)!.href,
@@ -494,16 +468,23 @@ function walkOrdered(
     children: OrderedNode[],
     attrs: Record<string, string>,
     depth: number,
+    namespaces: ReadonlyMap<string, string>,
   ) => void,
   depth = 0,
+  namespaces: ReadonlyMap<string, string> = new Map(),
 ): void {
   for (const node of nodes) {
     for (const [key, value] of Object.entries(node)) {
       if (!Array.isArray(value)) continue;
       const name = localName(key);
       const next = depth + (["ol", "navPoint"].includes(name) ? 1 : 0);
-      cb(name, value, (node[":@"] ?? {}) as Record<string, string>, next);
-      walkOrdered(value, cb, next);
+      const attrs = (node[":@"] ?? {}) as Record<string, string>;
+      const declarations = Object.entries(attrs).filter(([key]) => key.startsWith("@_xmlns:"));
+      const scope = declarations.length
+        ? new Map([...namespaces, ...declarations.map(([key, uri]) => [key.slice(8), uri] as const)])
+        : namespaces;
+      cb(name, value, attrs, next, scope);
+      walkOrdered(value, cb, next, scope);
     }
   }
 }
@@ -513,12 +494,11 @@ function orderedDocument(data: Uint8Array): OrderedNode[] {
 }
 function parseNav(data: Uint8Array, basename: string): TocEntry[] {
   const navs: Array<{ children: OrderedNode[]; type: string }> = [];
-  walkOrdered(orderedDocument(data), (name, children, attrs) => {
-    if (name === "nav")
-      navs.push({
-        children,
-        type: attrs["@_epub:type"] ?? attrs["@_type"] ?? "",
-      });
+  walkOrdered(orderedDocument(data), (name, children, attrs, _depth, namespaces) => {
+    if (name !== "nav") return;
+    const type = Object.entries(attrs).find(([key]) =>
+      key.endsWith(":type") && namespaces.get(key.slice(2, -5)) === "http://www.idpf.org/2007/ops");
+    navs.push({ children, type: type?.[1] ?? attrs["@_type"] ?? "" });
   });
   const toc =
     navs.find((nav) => nav.type.split(/\s+/).includes("toc")) ?? navs[0];
@@ -568,17 +548,6 @@ function parseNcx(data: Uint8Array, basename: string): TocEntry[] {
   if (!entries.length)
     throw new InvalidEpubError(`${basename}: toc.ncx has no navPoint entries`);
   return entries;
-}
-
-function requiredZip(
-  zip: Pick<Map<string, Uint8Array>, "get">,
-  name: string,
-  basename: string,
-): Uint8Array {
-  const data = zip.get(name);
-  if (!data)
-    throw new InvalidEpubError(`${basename}: missing zip member ${name}`);
-  return data;
 }
 
 function rootObject(

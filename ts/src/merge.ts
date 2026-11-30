@@ -3,9 +3,8 @@ import {
   baseZipEntries,
   buildFlatNav,
   buildOpf,
-  buildVolumeNav,
-  MERGE_MANIFEST_PATH,
-  readBookSummary,
+  readSummary,
+  readSummaryAsync,
 } from "./epub-io.js";
 import type {
   InputFile,
@@ -13,20 +12,23 @@ import type {
   MergeOptions,
   MergeResult,
   TocEntry,
-  SourceBook,
+  BookSummary,
   BlobInput,
   BlobResult,
   ExecutionOptions,
 } from "./models.js";
 import { safeBasename, sha256, utf8Encode } from "./utils.js";
-import { createZipOutput, joinChunks, readZip, type ZipEntry } from "./zip.js";
+import { createZipOutput, joinChunks, resourceCompression, type ZipEntry, type ZipSink } from "./zip.js";
+import { openZip, openZipBlob, type ZipIndex } from "./zip-reader.js";
+import { MERGE_MANIFEST_PATH, type RecordedSource, type RecordedFile, type ReferenceEdit } from "./merge-record.js";
+import { collectionToc } from "./toc.js";
 import {
   encodePath,
   resolvePath,
   remapReference,
   rewriteReferences,
 } from "./resources.js";
-import { sortSources } from "./ordering.js";
+import { filenameOrderKey, orderKey, sortByOrderKey } from "./ordering.js";
 
 const IMAGE_FONT_TYPES = new Set([
   "font/ttf",
@@ -41,89 +43,128 @@ const IMAGE_FONT_TYPES = new Set([
   "application/x-font-truetype",
 ]);
 
+type MergeStep =
+  | { type: "summary"; index: number }
+  | { type: "resource"; index: number; path: string }
+  | { type: "digest"; data: Uint8Array }
+  | { type: "write"; entry: ZipEntry };
+
+type StepResult = BookSummary | Uint8Array | string | undefined;
+
+export type PreparedBook = { index: ZipIndex; summary: BookSummary };
+
+type MergeExecution = ExecutionOptions & {
+  prepared?: ReadonlyMap<Blob, PreparedBook>;
+  digest?: (data: Uint8Array) => string | Promise<string>;
+};
+
 export function mergeEpubs(
   outputName: string,
   inputs: InputFile[],
   options: MergeOptions = {},
 ): MergeResult {
   const output = createZipOutput();
-  const job = mergeEntries(
-    outputName,
-    inputs.map((input) => input.name),
-    options,
-  );
+  const archives = new Map<number, ReturnType<typeof openZip>>();
+  const archive = (index: number) => {
+    const reader = archives.get(index) ?? openZip(inputs[index].data);
+    archives.set(index, reader);
+    return reader;
+  };
+  const job = mergeEntries(outputName, inputs.map((input) => input.name), options);
   let next = job.next();
   while (!next.done) {
-    if (typeof next.value === "number") next = job.next(inputs[next.value]);
-    else {
-      output.add(next.value);
-      next = job.next();
-    }
+    const step = next.value;
+    let result: StepResult;
+    if (step.type === "summary") result = readSummary(inputs[step.index].name, archive(step.index));
+    if (step.type === "resource") result = archive(step.index).get(step.path);
+    if (step.type === "digest") result = sha256(step.data);
+    if (step.type === "write") output.add(step.entry);
+    next = job.next(result);
   }
   return { name: outputName, data: joinChunks(output.finish()) };
 }
 
-// Blob inputs are loaded one at a time, inside the Worker or the caller's runtime.
-// The synchronous API and this entry point consume exactly the same merge plan.
+async function platformDigest(data: Uint8Array): Promise<string> {
+  if (!globalThis.crypto?.subtle) return sha256(data);
+  // Archive readers return owned ArrayBuffers. Keep the general Uint8Array API.
+  const bytes = data.buffer instanceof ArrayBuffer ? (data as Uint8Array<ArrayBuffer>) : data.slice();
+  const result = new Uint8Array(await globalThis.crypto.subtle.digest("SHA-256", bytes));
+  return Array.from(result, (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
 export async function mergeEpubFiles(
   outputName: string,
   inputs: BlobInput[],
   options: MergeOptions = {},
-  execution: ExecutionOptions = {},
+  execution: MergeExecution = {},
 ): Promise<BlobResult> {
+  const chunks = await mergeFiles(outputName, inputs, options, execution);
+  return { name: outputName, blob: new Blob(chunks, { type: "application/epub+zip" }) };
+}
+
+export async function mergeEpubTo(
+  outputName: string,
+  inputs: BlobInput[],
+  options: MergeOptions,
+  sink: ZipSink,
+  execution: MergeExecution = {},
+): Promise<void> {
+  await mergeFiles(outputName, inputs, options, execution, sink);
+}
+
+async function mergeFiles(
+  outputName: string,
+  inputs: BlobInput[],
+  options: MergeOptions,
+  execution: MergeExecution,
+  sink?: ZipSink,
+) {
   const output = createZipOutput();
-  const job = mergeEntries(
-    outputName,
-    inputs.map((input) => input.name),
-    options,
-    execution,
-  );
+  const archives = new Map<number, Awaited<ReturnType<typeof openZipBlob>>>();
+  const archive = async (index: number) => {
+    const blob = inputs[index].file;
+    const reader = archives.get(index) ?? await openZipBlob(blob, execution.prepared?.get(blob)?.index);
+    archives.set(index, reader);
+    return reader;
+  };
+  const digest = execution.digest ?? platformDigest;
+  const job = mergeEntries(outputName, inputs.map((input) => input.name), options, execution);
   let next = job.next();
   while (!next.done) {
     execution.signal?.throwIfAborted();
-    if (typeof next.value === "number") {
-      const file = inputs[next.value];
-      next = job.next({
-        name: file.name,
-        data: new Uint8Array(await file.file.arrayBuffer()),
-      });
-    } else {
-      output.add(next.value);
-      next = job.next();
+    const step = next.value;
+    let result: StepResult;
+    if (step.type === "summary") {
+      const file = inputs[step.index];
+      result = execution.prepared?.get(file.file)?.summary
+        ?? await readSummaryAsync(file.name, await archive(step.index));
     }
+    if (step.type === "resource") result = await (await archive(step.index)).get(step.path);
+    if (step.type === "digest") result = await digest(step.data);
+    if (step.type === "write") {
+      output.add(step.entry);
+      if (sink) await sink(output.drain());
+    }
+    execution.signal?.throwIfAborted();
+    next = job.next(result);
   }
-  return {
-    name: outputName,
-    blob: new Blob(output.finish(), { type: "application/epub+zip" }),
-  };
+  const chunks = output.finish();
+  if (sink) await sink(chunks);
+  return chunks;
 }
 
 interface PlannedResource {
   item: ManifestItem;
   sourcePath: string;
   targetHref: string;
-  canonicalHref: string;
-  action: "copy" | "rewrite" | "deduplicate";
-  level: 0 | 6;
 }
-function planSource(source: SourceBook, index: number) {
+function planSource(source: BookSummary, index: number) {
   const resources: PlannedResource[] = source.manifestItems
     .filter((item) => item.mediaType !== "application/x-dtbncx+xml")
     .map((item) => {
       const sourcePath = resolvePath(source.opfDir, item.href);
       const targetHref = encodePath(`v${index + 1}/${sourcePath}`);
-      return {
-        item,
-        sourcePath,
-        targetHref,
-        canonicalHref: targetHref,
-        action: "copy",
-        level: /image\/(?:png|jpeg|gif|webp|avif)|font\/woff2/.test(
-          item.mediaType,
-        )
-          ? 0
-          : 6,
-      };
+      return { item, sourcePath, targetHref } satisfies PlannedResource;
     });
   return {
     resources,
@@ -132,11 +173,32 @@ function planSource(source: SourceBook, index: number) {
     ),
   };
 }
-function readResource(input: InputFile, path: string): Uint8Array {
-  const data = readZip(input.data, new Set([path])).get(path);
-  if (!data)
-    throw new EpubMergeError(`${input.name}: missing resource ${path}`);
-  return data;
+function* readResource(index: number, name: string, path: string): Generator<MergeStep, Uint8Array, StepResult> {
+  const result = yield { type: "resource", index, path };
+  if (!(result instanceof Uint8Array))
+    throw new EpubMergeError(`${name}: missing resource ${path}`);
+  return result;
+}
+
+function* writeEntries(entries: Iterable<ZipEntry>): Generator<MergeStep, void, StepResult> {
+  for (const entry of entries) yield { type: "write", entry };
+}
+
+function rewriteDocument(data: Uint8Array, resource: PlannedResource, paths: Map<string, string>) {
+  const edits: ReferenceEdit[] = [];
+  const rewrites: Record<string, string> = Object.create(null);
+  const destination = decodeURIComponent(resource.targetHref);
+  let position = 0;
+  const result = rewriteReferences(data, resource.item.mediaType, (href) => {
+    const next = remapReference(href, resource.sourcePath, destination, paths);
+    if (next !== href) {
+      edits.push([position, href]);
+      rewrites[href] = next;
+    }
+    position++;
+    return next;
+  });
+  return { data: result, edits, rewrites };
 }
 
 function* mergeEntries(
@@ -144,7 +206,7 @@ function* mergeEntries(
   names: string[],
   options: MergeOptions,
   execution: ExecutionOptions = {},
-): Generator<ZipEntry | number, void, InputFile | undefined> {
+): Generator<MergeStep, void, StepResult> {
   const structure = options.structure ?? "volume";
   if (structure !== "volume" && structure !== "flat")
     throw new EpubMergeError("structure must be 'volume' or 'flat'");
@@ -152,29 +214,26 @@ function* mergeEntries(
     throw new EpubMergeError("At least one input EPUB is required");
 
   rejectDuplicateBasenames(names.map((name) => ({ name })));
-  const summaries = new Map<number, SourceBook>();
+  const summaries = new Map<number, BookSummary>();
   let order = names.map((_, index) => index);
-  if (!options.inputOrder) {
+  if (!options.inputOrder && names.length > 1) {
+    const keys = [];
     for (const index of order) {
-      execution.onProgress?.({
-        phase: "reading",
-        completed: index,
-        total: names.length,
-        file: names[index],
-      });
-      const input = (yield index)!;
-      summaries.set(index, readBookSummary(input));
+      const name = safeBasename(names[index]);
+      let key = filenameOrderKey(name);
+      if (!key) {
+        execution.onProgress?.({ phase: "reading", completed: index, total: names.length, file: names[index] });
+        const summary = (yield { type: "summary", index }) as BookSummary;
+        summaries.set(index, summary);
+        key = orderKey(summary);
+      }
+      keys.push({ name, key, value: index });
     }
-    const byName = new Map(
-      names.map((name, index) => [safeBasename(name), index]),
-    );
-    order = sortSources([...summaries.values()]).map((source) =>
-      byName.get(source.basename)!,
-    );
+    order = sortByOrderKey(keys);
   }
 
   const title = options.title ?? outputName.replace(/\.epub$/i, "");
-  yield* baseZipEntries();
+  yield* writeEntries(baseZipEntries());
   const outputItems: ManifestItem[] = [];
   const spineIds: string[] = [];
   const resourcePool = new Map<string, string>();
@@ -182,8 +241,7 @@ function* mergeEntries(
   const written = new Set<string>();
   const volumeToc: Array<{ title: string; href: string; entries: TocEntry[] }> =
     [];
-  const flatToc: TocEntry[] = [];
-  const manifestSources: Record<string, unknown>[] = [];
+  const manifestSources: RecordedSource[] = [];
   let firstHref = "#";
   let hasCover = false;
   let language = "en";
@@ -200,8 +258,7 @@ function* mergeEntries(
       total: order.length,
       file: names[inputIndex],
     });
-    const input = (yield inputIndex)!;
-    const source = summaries.get(inputIndex) ?? readBookSummary(input);
+    const source = summaries.get(inputIndex) ?? ((yield { type: "summary", index: inputIndex }) as BookSummary);
     const plan = planSource(source, sourceIndex);
     const hrefMap = plan.paths;
     let completed = 0;
@@ -224,8 +281,9 @@ function* mergeEntries(
     );
     for (const creator of source.creators) creators.add(creator);
     const idMap = new Map<string, string>();
-    const fileRecords: Record<string, unknown>[] = [];
-    const rewrites: Record<string, Record<string, string>> = {};
+    const fileRecords: RecordedFile[] = [];
+    const rewrites: Record<string, Record<string, string>> = Object.create(null);
+    const referenceEdits: Record<string, ReferenceEdit[]> = Object.create(null);
 
     // Binary resources cannot contain local references. Resolve their pooling
     // before processing documents, and write each unique resource immediately.
@@ -233,18 +291,16 @@ function* mergeEntries(
       const item = resource.item;
       let finalHref = resource.targetHref;
       if (canPool(item.mediaType)) {
-        const data = readResource(input, resource.sourcePath);
-        const key = `${item.mediaType.toLowerCase()}:${sha256(data)}`;
+        const data = yield* readResource(inputIndex, source.basename, resource.sourcePath);
+        const digest = yield { type: "digest", data };
+        const key = `${item.mediaType.toLowerCase()}:${digest}`;
         finalHref = resourcePool.get(key) ?? finalHref;
         resourcePool.set(key, finalHref);
-        resource.canonicalHref = finalHref;
-        resource.action =
-          finalHref === resource.targetHref ? "copy" : "deduplicate";
-        hrefMap.set(resource.sourcePath, resource.canonicalHref);
+        hrefMap.set(resource.sourcePath, finalHref);
         const name = `OEBPS/${decodeURIComponent(finalHref)}`;
-        if (resource.action !== "deduplicate" && !written.has(name)) {
+        if (finalHref === resource.targetHref && !written.has(name)) {
           written.add(name);
-          yield { name, data, level: resource.level };
+          yield { type: "write", entry: { name, data, level: resourceCompression(item.mediaType) } };
         }
         completed++;
         progress();
@@ -284,25 +340,17 @@ function* mergeEntries(
     for (const resource of plan.resources) {
       const item = resource.item;
       if (canPool(item.mediaType)) continue;
-      const original = readResource(input, resource.sourcePath);
-      const rewriteMap: Record<string, string> = {};
-      const data = rewriteReferences(original, item.mediaType, (href) => {
-        const result = remapReference(
-          href,
-          resource.sourcePath,
-          decodeURIComponent(resource.targetHref),
-          hrefMap,
-        );
-        if (result !== href) rewriteMap[href] = result;
-        return result;
-      });
-      resource.action = data === original ? "copy" : "rewrite";
-      if (Object.keys(rewriteMap).length) rewrites[item.href] = rewriteMap;
-      yield {
+      const original = yield* readResource(inputIndex, source.basename, resource.sourcePath);
+      const { data, edits, rewrites: mapping } = rewriteDocument(original, resource, hrefMap);
+      if (edits.length) {
+        rewrites[item.href] = mapping;
+        referenceEdits[item.href] = edits;
+      }
+      yield { type: "write", entry: {
         name: `OEBPS/${decodeURIComponent(resource.targetHref)}`,
-        data: resource.action === "copy" ? original : data,
-        level: resource.level,
-      };
+        data,
+        level: resourceCompression(item.mediaType),
+      } };
       completed++;
       progress();
     }
@@ -324,11 +372,6 @@ function* mergeEntries(
       href: remapped.find((entry) => entry.href)?.href ?? "#",
       entries: remapped,
     });
-    flatToc.push(
-      ...remapped
-        .filter((entry) => entry.href)
-        .map((entry) => ({ ...entry, depth: 0 })),
-    );
     manifestSources.push({
       basename: source.basename,
       title: source.title,
@@ -340,6 +383,7 @@ function* mergeEntries(
       spine: source.spineIds,
       toc: source.toc,
       rewrites,
+      ...(Object.keys(referenceEdits).length ? { reference_edits: referenceEdits } : {}),
     });
   }
 
@@ -348,14 +392,11 @@ function* mergeEntries(
     completed: order.length,
     total: order.length,
   });
-  yield {
+  yield* writeEntries([{
     name: "OEBPS/nav-merged.xhtml",
-    data:
-      structure === "flat"
-        ? buildFlatNav(title, firstHref, flatToc)
-        : buildVolumeNav(title, firstHref, volumeToc),
-  };
-  yield {
+    data: buildFlatNav(title, firstHref, collectionToc(volumeToc, structure)),
+  },
+  {
     name: "OEBPS/content.opf",
     data: buildOpf(
       title,
@@ -366,8 +407,7 @@ function* mergeEntries(
       "nav-merged.xhtml",
       { spine: spineProperties, pageProgressionDirection },
     ),
-  };
-  yield {
+  }, {
     name: MERGE_MANIFEST_PATH,
     data: utf8Encode(
       JSON.stringify(
@@ -383,7 +423,7 @@ function* mergeEntries(
         2,
       ),
     ),
-  };
+  }]);
 }
 
 function rejectDuplicateBasenames(inputs: Array<{ name: string }>): void {

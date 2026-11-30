@@ -1,143 +1,145 @@
 import { ManifestError } from "./errors.js";
+import { baseZipEntries, buildOpf, buildFlatNav } from "./epub-io.js";
 import {
-  baseZipEntries,
-  buildOpf,
-  buildFlatNav,
   MERGE_MANIFEST_PATH,
   requireMergeManifest,
-} from "./epub-io.js";
-import type {
-  SplitResult,
-  TocEntry,
-  ManifestItem,
-  PackageMetadata,
-  BlobResult,
-  ExecutionOptions,
-} from "./models.js";
+  type RecordedFile,
+  type RecordedSource,
+} from "./merge-record.js";
+import type { SplitResult, ManifestItem, BlobResult, ExecutionOptions } from "./models.js";
 import { archivePath, resolvePath, rewriteReferences } from "./resources.js";
-import { dirnamePosix, safeBasename } from "./utils.js";
-import { createZipOutput, readZip, writeZip, type ZipEntry } from "./zip.js";
+import { dirnamePosix } from "./utils.js";
+import { createZipOutput, resourceCompression, writeZip, type ZipEntry, type ZipSink } from "./zip.js";
+import { openZip, openZipBlob } from "./zip-reader.js";
 
-export function splitEpub(input: Uint8Array): SplitResult[] {
-  const sources = readSources(input);
-  return sources.map((source) => ({
-    name: safeBasename(String(source.basename)),
-    data: writeZip(splitSourceEntries(input, source)),
-  }));
-}
-
-export async function splitEpubFile(
-  input: Blob,
-  execution: ExecutionOptions = {},
-): Promise<BlobResult[]> {
-  const data = new Uint8Array(await input.arrayBuffer());
-  const sources = readSources(data);
-  const results: BlobResult[] = [];
-  for (const [index, source] of sources.entries()) {
-    const writer = createZipOutput();
-    for (const entry of splitSourceEntries(data, source)) {
-      execution.signal?.throwIfAborted();
-      writer.add(entry);
-    }
-    results.push({
-      name: safeBasename(String(source.basename)),
-      blob: new Blob(writer.finish(), { type: "application/epub+zip" }),
-    });
-    execution.onProgress?.({
-      phase: "restoring",
-      completed: index + 1,
-      total: sources.length,
-      file: String(source.basename),
-    });
-  }
-  return results;
-}
-function readSources(input: Uint8Array): Array<Record<string, unknown>> {
-  const manifestData = readZip(input, new Set([MERGE_MANIFEST_PATH])).get(
-    MERGE_MANIFEST_PATH,
-  );
-  if (!manifestData)
+function readSources(data: Uint8Array | undefined, archive: ReadonlyMap<string, unknown>) {
+  if (!data)
     throw new ManifestError(
       "This EPUB has no merge record. Split requires a book merged with this tool.",
     );
-  return requireMergeManifest(manifestData).sources as Array<
-    Record<string, unknown>
-  >;
+  return requireMergeManifest(data, (path) => archive.has(path)).sources;
 }
 
-function* splitSourceEntries(
-  input: Uint8Array,
-  source: Record<string, unknown>,
-): Generator<ZipEntry> {
-  const files = source.files as Array<Record<string, unknown>>;
-  const spine = source.spine as string[];
-  const toc = source.toc as TocEntry[];
-  const rewrites = (source.rewrites ?? {}) as Record<
-    string,
-    Record<string, string>
-  >;
-  const items: ManifestItem[] = files.map((file) => ({
-    id: String(file.id),
-    href: String(file.href),
-    mediaType: String(file.media_type),
-    properties: ((file.properties as string[] | undefined) ?? []).filter(
-      (p) => p !== "nav",
-    ),
+function planVolume(source: RecordedSource) {
+  const items: ManifestItem[] = source.files.map((file) => ({
+    id: file.id,
+    href: file.href,
+    mediaType: file.media_type,
+    properties: (file.properties ?? []).filter((p) => p !== "nav"),
   }));
-  const opfPath = archivePath(String(source.opf_path));
+  const opfPath = archivePath(source.opf_path);
   const opfDir = dirnamePosix(opfPath);
+  const paths = new Set(items.map(({ href }) => resolvePath(opfDir, href)));
   let navHref = "epub-toolkit-nav.xhtml";
-  while (
-    items.some(
-      (item) => resolvePath(opfDir, item.href) === resolvePath(opfDir, navHref),
-    )
-  )
-    navHref = "_" + navHref;
-  yield* baseZipEntries(opfPath);
-  yield {
-    name: resolvePath(opfDir, navHref),
-    data: buildFlatNav(String(source.title), toc[0]?.href ?? "#", toc),
-  };
-  yield {
-    name: opfPath,
-    data: buildOpf(
-      String(source.title),
-      String(source.language ?? "en"),
-      (source.creators as string[] | undefined) ?? [],
-      items,
-      spine,
-      navHref,
-      (source.package_metadata ?? {}) as PackageMetadata,
-    ),
-  };
-  for (const file of files) {
-    const mergedHref = String(file.merged_href);
-    const originalHref = String(file.href);
-    const path = resolvePath("OEBPS", mergedHref);
-    const data = readZip(input, new Set([path])).get(path);
-    if (!data)
-      throw new ManifestError(
-        `manifest references missing merged resource ${mergedHref}`,
-      );
-    const mapping = rewrites[originalHref] ?? {};
-    const reverse = new Map(
-      Object.entries(mapping).map(([old, next]) => [next, old]),
-    );
-    const restored = reverse.size
-      ? rewriteReferences(
-          data,
-          String(file.media_type),
-          (href) => reverse.get(href) ?? href,
-        )
-      : data;
-    yield {
-      name: resolvePath(opfDir, originalHref),
-      data: restored,
-      level: /image\/(?:png|jpeg|gif|webp|avif)|font\/woff2/.test(
-        String(file.media_type),
-      )
-        ? 0
-        : 6,
-    };
+  while (paths.has(resolvePath(opfDir, navHref))) navHref = "_" + navHref;
+  const entries: ZipEntry[] = [
+    ...baseZipEntries(opfPath),
+    {
+      name: resolvePath(opfDir, navHref),
+      data: buildFlatNav(source.title, source.toc[0]?.href ?? "#", source.toc),
+    },
+    {
+      name: opfPath,
+      data: buildOpf(
+        source.title, source.language ?? "en", source.creators ?? [], items,
+        source.spine, navHref, source.package_metadata ?? {},
+      ),
+    },
+  ];
+  return { opfDir, entries };
+}
+
+function restoreFile(
+  data: Uint8Array | undefined,
+  file: RecordedFile,
+  source: RecordedSource,
+  opfDir: string,
+): ZipEntry {
+  if (!data)
+    throw new ManifestError(`${source.basename}: missing merged resource ${file.merged_href}`);
+  const edits = source.reference_edits && Object.hasOwn(source.reference_edits, file.href)
+    ? source.reference_edits[file.href]
+    : undefined;
+  if (edits?.length) {
+    let position = 0;
+    let edit = 0;
+    data = rewriteReferences(data, file.media_type, (href) => {
+      const current = position++;
+      return edits[edit]?.[0] === current ? edits[edit++][1] : href;
+    });
+    if (edit !== edits.length)
+      throw new ManifestError(`${source.basename}: cannot restore references in ${file.href}`);
+  } else {
+    const legacy = Object.entries(source.rewrites?.[file.href] ?? {});
+    if (legacy.length) {
+      const reverse = new Map(legacy.map(([original, next]) => [next, original]));
+      data = rewriteReferences(data, file.media_type, (href) => reverse.get(href) ?? href);
+    }
+  }
+  return { name: resolvePath(opfDir, file.href), data, level: resourceCompression(file.media_type) };
+}
+
+export function splitEpub(input: Uint8Array): SplitResult[] {
+  const archive = openZip(input);
+  const sources = readSources(archive.get(MERGE_MANIFEST_PATH), archive.index);
+  function* entries(source: RecordedSource) {
+    const plan = planVolume(source);
+    yield* plan.entries;
+    for (const file of source.files)
+      yield restoreFile(archive.get(resolvePath("OEBPS", file.merged_href)), file, source, plan.opfDir);
+  }
+  return sources.map((source) => ({ name: source.basename, data: writeZip(entries(source)) }));
+}
+
+type VolumeConsumer = (
+  name: string,
+  write: (sink?: ZipSink) => Promise<Uint8Array<ArrayBuffer>[]>,
+) => Promise<void>;
+
+export async function splitEpubFile(input: Blob, execution: ExecutionOptions = {}): Promise<BlobResult[]> {
+  const results: BlobResult[] = [];
+  await splitEpubTo(input, async (name, write) => {
+    results.push({ name, blob: new Blob(await write(), { type: "application/epub+zip" }) });
+  }, execution);
+  return results;
+}
+
+const yieldToHost = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+export async function splitEpubTo(
+  input: Blob,
+  consumeVolume: VolumeConsumer,
+  execution: ExecutionOptions = {},
+): Promise<void> {
+  execution.signal?.throwIfAborted();
+  const archive = await openZipBlob(input);
+  const sources = readSources(await archive.get(MERGE_MANIFEST_PATH), archive.index);
+  for (const [index, source] of sources.entries()) {
+    execution.signal?.throwIfAborted();
+    await consumeVolume(source.basename, async (sink) => {
+      const { opfDir, entries } = planVolume(source);
+      const writer = createZipOutput();
+      for (const entry of entries) writer.add(entry);
+      let lastYield = performance.now();
+      for (const file of source.files) {
+        execution.signal?.throwIfAborted();
+        const data = await archive.get(resolvePath("OEBPS", file.merged_href));
+        execution.signal?.throwIfAborted();
+        writer.add(restoreFile(data, file, source, opfDir));
+        if (sink) await sink(writer.drain());
+        if (execution.signal && performance.now() - lastYield >= 16) {
+          await yieldToHost();
+          lastYield = performance.now();
+        }
+      }
+      execution.signal?.throwIfAborted();
+      const chunks = writer.finish();
+      if (sink) await sink(chunks);
+      return chunks;
+    });
+    execution.onProgress?.({
+      phase: "restoring", completed: index + 1, total: sources.length, file: source.basename,
+    });
+    if (execution.signal && index + 1 < sources.length) await yieldToHost();
   }
 }

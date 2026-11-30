@@ -1,13 +1,20 @@
 from __future__ import annotations
+
 import zipfile
 from pathlib import Path
-from .epub_io import MERGE_MANIFEST_PATH, read_source_book, require_manifest
+
+from .epub_io import read_book_summary
+from .merge_record import MERGE_MANIFEST_PATH, require_manifest
 
 
 def inspect_epub(path: Path | str) -> dict:
-    book = read_source_book(Path(path))
-    with zipfile.ZipFile(Path(path).expanduser(), "r") as zf:
-        manifest = require_manifest(zf.read(MERGE_MANIFEST_PATH)) if MERGE_MANIFEST_PATH in zf.namelist() else None
+    path = Path(path).expanduser()
+    with zipfile.ZipFile(path) as archive:
+        book = read_book_summary(path, archive)
+        manifest = (
+            require_manifest(archive.read(MERGE_MANIFEST_PATH), archive.NameToInfo.__contains__)
+            if MERGE_MANIFEST_PATH in archive.NameToInfo else None
+        )
     return {
         "tool_generated": manifest is not None,
         "schema": manifest["schema"] if manifest else None,

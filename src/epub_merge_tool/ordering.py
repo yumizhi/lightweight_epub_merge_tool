@@ -4,7 +4,7 @@ import re
 from pathlib import Path
 
 from .errors import OrderingError
-from .models import SourceBook
+from .models import BookSummary
 
 
 SPECIAL_MARKERS = ("bd", "blu-ray", "bluray", "特典", "特装", "限定", "another")
@@ -23,8 +23,8 @@ CHINESE_DIGITS = {
 }
 
 
-def sort_sources(sources: list[SourceBook]) -> list[SourceBook]:
-    keyed: list[tuple[tuple[int, ...], SourceBook]] = []
+def sort_sources(sources: list[BookSummary]) -> list[BookSummary]:
+    keyed: list[tuple[tuple[int, ...], BookSummary]] = []
     for source in sources:
         key = order_key(source)
         keyed.append((key, source))
@@ -38,7 +38,7 @@ def sort_sources(sources: list[SourceBook]) -> list[SourceBook]:
     return [source for _, source in sorted(keyed, key=lambda item: item[0])]
 
 
-def order_key(source: SourceBook) -> tuple[int, ...]:
+def order_key(source: BookSummary) -> tuple[int, ...]:
     filename = Path(source.basename).stem
     decimal = _decimal_key(filename)
     if decimal:
@@ -91,8 +91,10 @@ def _parse_chinese_number(text: str) -> int | None:
         return 10
     if "十" in text:
         left, _, right = text.partition("十")
-        tens = CHINESE_DIGITS.get(left, 1) if left else 1
-        ones = CHINESE_DIGITS.get(right, 0) if right else 0
+        tens = CHINESE_DIGITS.get(left) if left else 1
+        ones = CHINESE_DIGITS.get(right) if right else 0
+        if tens is None or ones is None:
+            return None
         return tens * 10 + ones
     total = 0
     for char in text:

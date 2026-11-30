@@ -1,5 +1,5 @@
 import { OrderingError } from "./errors.js";
-import type { SourceBook } from "./models.js";
+import type { BookSummary } from "./models.js";
 
 const SPECIAL_MARKERS = [
   "bd",
@@ -24,33 +24,37 @@ const CHINESE_DIGITS = new Map<string, number>([
   ["九", 9],
 ]);
 
-export function sortSources(sources: SourceBook[]): SourceBook[] {
-  const keyed = sources.map((source) => ({ key: orderKey(source), source }));
+export function sortSources<T extends Pick<BookSummary, "basename" | "title" | "toc">>(sources: T[]): T[] {
+  return sortByOrderKey(sources.map((source) => ({
+    key: orderKey(source), name: source.basename, value: source,
+  })));
+}
+
+export function sortByOrderKey<T>(keyed: { key?: number[]; name: string; value: T }[]): T[] {
   const seen = new Map<string, string>();
-  for (const item of keyed) {
-    const key = item.key.join(".");
-    const other = seen.get(key);
-    if (other) {
-      throw new OrderingError(
-        `Ambiguous input order: '${item.source.basename}' and '${other}' share order key (${item.key.join(",")})`,
-      );
-    }
-    seen.set(key, item.source.basename);
+  for (const { key, name } of keyed) {
+    if (!key) throw new OrderingError(`Could not determine input order for '${name}'`);
+    const serialized = key.join(".");
+    const other = seen.get(serialized);
+    if (other)
+      throw new OrderingError(`Ambiguous input order: '${name}' and '${other}' share order key (${key.join(",")})`);
+    seen.set(serialized, name);
   }
-  return keyed
-    .sort((a, b) => compareKey(a.key, b.key))
-    .map((item) => item.source);
+  return [...keyed].sort((a, b) => compareKey(a.key!, b.key!)).map(({ value }) => value);
+}
+
+export function filenameOrderKey(basename: string): number[] | undefined {
+  const filename = basename.replace(/\.epub$/i, "");
+  const numbers = [...numberList(filename), ...chineseOrdinals(filename)];
+  return decimalKey(filename) ?? specialKey(filename) ?? (numbers.length ? numbers : undefined);
 }
 
 export function orderKey(
-  source: Pick<SourceBook, "basename" | "title" | "toc">,
+  source: Pick<BookSummary, "basename" | "title" | "toc">,
 ): number[] {
-  const filename = source.basename.replace(/\.epub$/i, "");
-  const decimal = decimalKey(filename);
-  if (decimal) return decimal;
-  const special = specialKey(filename);
-  if (special) return special;
-  for (const text of [filename, source.title, source.toc[0]?.title ?? ""]) {
+  const key = filenameOrderKey(source.basename);
+  if (key) return key;
+  for (const text of [source.title, source.toc[0]?.title ?? ""]) {
     const numbers = [...numberList(text), ...chineseOrdinals(text)];
     if (numbers.length) return numbers;
   }

@@ -1,3 +1,4 @@
+import { sortByOrderKey } from "../../../ts/src/ordering.js";
 import type { ProcessingProgress } from "../../../ts/src/models.js";
 import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
@@ -36,7 +37,7 @@ const emptySession = (): Session => ({
   error: "",
   stale: false,
 });
-const workerFile = (file: File) => ({ name: file.name, file });
+const workerFile = (file: File, id?: string) => ({ name: file.name, file, id });
 const message = (error: unknown) =>
   error instanceof Error ? error.message : String(error);
 const isCancelled = (error: unknown) =>
@@ -61,7 +62,7 @@ export function useWorkspace(copy: Copy) {
   const [title, setTitle] = useState("");
   const [outputName, setOutputName] = useState("collection.epub");
   const [structure, setStructure] = useState<"volume" | "flat">("volume");
-  const { run, cancel } = useEpubWorker();
+  const { run, cancel, retain } = useEpubWorker();
   const generation = useRef(0);
   const urls = useRef(new Set<string>());
   const temporaryUrls = useRef(
@@ -77,7 +78,8 @@ export function useWorkspace(copy: Copy) {
     for (const url of urls.current)
       if (!next.has(url)) URL.revokeObjectURL(url);
     urls.current = next;
-  }, [sessions]);
+    retain(Object.values(sessions).flatMap((session) => session.books.map((book) => book.id)));
+  }, [sessions, retain]);
   useEffect(
     () => () => {
       generation.current++;
@@ -163,7 +165,7 @@ export function useWorkspace(copy: Copy) {
       try {
         const response = await run({
           type: "analyze",
-          file: workerFile(record.file),
+          file: workerFile(record.file, record.id),
         });
         if (current !== generation.current) return;
         if (response.type === "analyze")
@@ -215,24 +217,15 @@ export function useWorkspace(copy: Copy) {
   }
   function sort() {
     if (taskRef.current) return;
-    const keys = active.books.map((b) => b.orderKey?.join("."));
-    if (keys.some((k) => !k) || new Set(keys).size !== active.books.length) {
+    try {
+      const books = sortByOrderKey(active.books.map((book) => ({
+        name: book.file.name, key: book.orderKey, value: book,
+      })));
+      update(mode, (s) => ({ ...invalidated(s), books }));
+      toast.success(copy.autoDone);
+    } catch {
       toast.error(copy.autoError);
-      return;
     }
-    update(mode, (s) => ({
-      ...invalidated(s),
-      books: [...s.books].sort((a, b) => {
-        const x = a.orderKey!,
-          y = b.orderKey!;
-        for (let i = 0; i < Math.max(x.length, y.length); i++) {
-          const d = (x[i] ?? -1) - (y[i] ?? -1);
-          if (d) return d;
-        }
-        return 0;
-      }),
-    }));
-    toast.success(copy.autoDone);
   }
   function createOutput(name: string, blob: Blob): OutputFile {
     return { name, blob, url: URL.createObjectURL(blob) };
@@ -263,7 +256,7 @@ export function useWorkspace(copy: Copy) {
         mode === "merge"
           ? {
               type: "merge",
-              files: books.map((b) => workerFile(b.file)),
+              files: books.map((b) => workerFile(b.file, b.id)),
               outputName:
                 (outputName.trim() || "collection").replace(/\.epub$/i, "") +
                 ".epub",
@@ -273,7 +266,7 @@ export function useWorkspace(copy: Copy) {
                 inputOrder: true,
               },
             }
-          : { type: "split", file: workerFile(books[0].file) },
+          : { type: "split", file: workerFile(books[0].file, books[0].id) },
         (progress) => onProgress(current, progress),
       );
       if (current !== generation.current) return;

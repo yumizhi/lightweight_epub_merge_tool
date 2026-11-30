@@ -72,5 +72,8 @@ export function useEpubWorker() {
     },
     [],
   );
-  return { run, cancel };
+  const retain = useCallback((ids: string[]) => {
+    worker.current?.postMessage({ type: "retain", ids });
+  }, []);
+  return { run, cancel, retain };
 }

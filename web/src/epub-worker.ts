@@ -1,19 +1,24 @@
-import {
-  inspectEpub,
-  mergeEpubFiles,
-  splitEpubFile,
-} from "../../ts/src/index.js";
+import { mergeEpubFiles, type PreparedBook } from "../../ts/src/merge.js";
+import { splitEpubFile } from "../../ts/src/split.js";
+import { readSummaryAsync } from "../../ts/src/epub-io.js";
+import { inspectSummary } from "../../ts/src/inspect.js";
+import { MERGE_MANIFEST_PATH } from "../../ts/src/merge-record.js";
 import { orderKey } from "../../ts/src/ordering.js";
 import { archiveFiles } from "../../ts/src/zip.js";
-import type {
-  WorkerFile,
-  WorkerReply,
-  WorkerRequest,
-  WorkerResponse,
-} from "./worker-protocol";
+import { openZipBlob } from "../../ts/src/zip-reader.js";
+import type { WorkerReply, WorkerRequest, WorkerResponse } from "./worker-protocol";
+
+const books = new Map<string, PreparedBook>();
 
 self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
   const request = event.data;
+  if (request.type === "retain") {
+    const ids = new Set(request.ids);
+    for (const id of books.keys()) {
+      if (!ids.has(id)) books.delete(id);
+    }
+    return;
+  }
   let response: WorkerResponse;
   const onProgress = (
     progress: import("../../ts/src/models.js").ProcessingProgress,
@@ -32,12 +37,15 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
   };
   try {
     if (request.type === "analyze") {
-      const source = await readFile(request.file);
-      const report = inspectEpub(source.data);
+      const file = request.file;
+      const archive = await openZipBlob(file.file);
+      const summary = await readSummaryAsync(file.name, archive);
+      const report = inspectSummary(summary, await archive.get(MERGE_MANIFEST_PATH), archive.index);
+      if (file.id) books.set(file.id, { index: archive.index, summary });
       let key: number[] | undefined;
       try {
         key = orderKey({
-          basename: source.name,
+          basename: file.name,
           title: report.title,
           toc: report.toc,
         });
@@ -50,19 +58,19 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
         orderKey: key,
       };
     } else if (request.type === "merge") {
+      const prepared = new Map<Blob, PreparedBook>();
+      for (const file of request.files) {
+        const book = file.id ? books.get(file.id) : undefined;
+        if (book) prepared.set(file.file, book);
+      }
       response = {
         type: "merge",
         ...(await mergeEpubFiles(
           request.outputName,
           request.files,
           request.options,
-          { onProgress },
+          { onProgress, prepared },
         )),
-      };
-    } else if (request.type === "inspect") {
-      response = {
-        type: "inspect",
-        report: inspectEpub((await readFile(request.file)).data),
       };
     } else if (request.type === "split") {
       response = {
@@ -89,9 +97,3 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
     requestId: request.requestId,
   } satisfies WorkerReply);
 };
-async function readFile(file: WorkerFile) {
-  return {
-    name: file.name,
-    data: new Uint8Array(await file.file.arrayBuffer()),
-  };
-}

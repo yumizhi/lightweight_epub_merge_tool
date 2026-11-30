@@ -1,18 +1,31 @@
 #!/usr/bin/env node
-import {
-  readFileSync,
-  writeFileSync,
-  mkdirSync,
-  openAsBlob,
-  createWriteStream,
-} from "node:fs";
-import { join, basename } from "node:path";
-import { pipeline } from "node:stream/promises";
-import { Readable } from "node:stream";
+import { openAsBlob } from "node:fs";
+import { mkdir, mkdtemp, open, rename, rm } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { join, basename, dirname } from "node:path";
 import { EpubMergeError } from "./errors.js";
-import { inspectEpub } from "./inspect.js";
-import { mergeEpubFiles } from "./merge.js";
-import { splitEpub } from "./split.js";
+import { inspectEpubFile } from "./inspect.js";
+import { mergeEpubTo } from "./merge.js";
+import { splitEpubTo } from "./split.js";
+import type { ZipSink } from "./zip.js";
+
+async function writeOutput(path: string, write: (sink: ZipSink) => Promise<unknown>) {
+  const temporaryDir = await mkdtemp(join(dirname(path), ".epub-toolkit-"));
+  const temporaryFile = join(temporaryDir, "output.epub");
+  try {
+    const file = await open(temporaryFile, "wx");
+    try {
+      await write(async (chunks) => {
+        for (const chunk of chunks) await file.writeFile(chunk);
+      });
+    } finally {
+      await file.close();
+    }
+    await rename(temporaryFile, path);
+  } finally {
+    await rm(temporaryDir, { recursive: true, force: true });
+  }
+}
 
 async function main(argv: string[]): Promise<number> {
   const [command, ...args] = argv;
@@ -26,8 +39,8 @@ async function main(argv: string[]): Promise<number> {
   }
   try {
     if (command === "merge") return await runMerge(args);
-    if (command === "inspect") return runInspect(args);
-    if (command === "split") return runSplit(args);
+    if (command === "inspect") return await runInspect(args);
+    if (command === "split") return await runSplit(args);
     usage();
     return 2;
   } catch (error) {
@@ -60,29 +73,23 @@ async function runMerge(args: string[]): Promise<number> {
   if (rest.length < 2)
     throw new EpubMergeError("merge requires OUTPUT and INPUT...");
   const [output, ...inputs] = rest;
-  const result = await mergeEpubFiles(
-    basename(output),
-    await Promise.all(
-      inputs.map(async (name) => ({ name, file: await openAsBlob(name) })),
-    ),
-    { title, structure, inputOrder },
+  const files = await Promise.all(
+    inputs.map(async (name) => ({ name, file: await openAsBlob(name) })),
   );
-  await pipeline(
-    Readable.fromWeb(
-      result.blob.stream() as import("node:stream/web").ReadableStream<Uint8Array>,
-    ),
-    createWriteStream(output),
-  );
+  await writeOutput(output, (sink) => mergeEpubTo(
+    basename(output), files, { title, structure, inputOrder }, sink,
+    { digest: (data) => createHash("sha256").update(data).digest("hex") },
+  ));
   return 0;
 }
 
-function runInspect(args: string[]): number {
+async function runInspect(args: string[]): Promise<number> {
   if (args.length !== 1) throw new EpubMergeError("inspect requires INPUT");
-  console.log(JSON.stringify(inspectEpub(readFileSync(args[0])), null, 2));
+  console.log(JSON.stringify(await inspectEpubFile(await openAsBlob(args[0])), null, 2));
   return 0;
 }
 
-function runSplit(args: string[]): number {
+async function runSplit(args: string[]): Promise<number> {
   let outDir = "";
   const rest: string[] = [];
   for (let i = 0; i < args.length; i++) {
@@ -94,9 +101,17 @@ function runSplit(args: string[]): number {
   }
   if (rest.length !== 1 || !outDir)
     throw new EpubMergeError("split requires INPUT --out-dir DIR");
-  mkdirSync(outDir, { recursive: true });
-  for (const result of splitEpub(readFileSync(rest[0]))) {
-    writeFileSync(join(outDir, result.name), result.data);
+  await mkdir(outDir, { recursive: true });
+  const completed: string[] = [];
+  try {
+    await splitEpubTo(await openAsBlob(rest[0]), async (name, write) => {
+      await writeOutput(join(outDir, name), write);
+      completed.push(name);
+    });
+  } catch (error) {
+    if (!completed.length) throw error;
+    const message = error instanceof Error ? error.message : String(error);
+    throw new EpubMergeError(`${message}. Restored before failure: ${completed.join(", ")}`);
   }
   return 0;
 }

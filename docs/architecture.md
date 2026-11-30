@@ -26,25 +26,21 @@ The processing path is:
 
 `File → ZIP metadata → OPF/navigation → resource plan → binary pooling → reference checks/rewrites → ZIP entries → Blob → download`
 
-`readBookSummary` uses fflate's ZIP filter to inflate only the container, package, and navigation. It scans ZIP member names to check manifest resources. It does not inflate images or fonts or compute a whole-book digest. Analysis and Inspect still read one complete **compressed** input buffer; the ZIP reader is not a seekable Blob reader.
+`readBookSummary` keeps its public result shape. Internally, book summaries only include the OPF and navigation data. Each open archive has a single central-directory index used to locate members. Web and Node Blob readers read the ZIP directory and requested entries by range. The Worker retains metadata and indexes for files in the workspace and releases them when those files are removed. It does not retain decoded resource data between operations.
 
-Merge assigns source paths and compression choices in a small per-source plan. Binary images and plain fonts are processed first, so their canonical destinations are known before documents are checked. A resource is hashed once, pooled if the media type and SHA-256 agree, and written immediately when unique. SVG, XHTML and CSS are kept separate because they contain references. Whole-book SHA-256 values are no longer computed during merge: reconstruction has no consumer for them. The public `readSourceBook` API retains its existing digest and full asset map.
+Merge assigns output paths per volume and resolves binary pooling before checking document links. Each image or plain font is hashed once. Browser Blob merges use Web Crypto when available, and the Node CLI supplies native SHA-256. The synchronous core and Blob APIs use the same merge rules. Automatic ordering can use an unambiguous filename key without parsing that book in a separate pass. A single input does not need an order key.
 
-Documents are inflated one at a time. Every supported local reference is checked against the plan, including collections without duplicate resources. Only changed references are rewritten. Unchanged document bytes are passed to the ZIP writer directly, preserving formatting and avoiding another UTF-8 encoding pass.
+Unchanged documents keep their original bytes. When links change, the merge record stores edits by reference position so several original links can share one pooled destination without becoming indistinguishable during split. Legacy records still use their existing reverse map. Record validation checks the fields and referenced ZIP members before split publishes results.
 
-The synchronous `mergeEpubs` API and asynchronous `mergeEpubFiles` entry point consume the same generator and resource plan. The latter loads one source Blob at a time. Automatic ordering needs a metadata prepass; explicit input order avoids that prepass. Neither path retains all source books' decoded resource maps.
-
-Split reads the merge record and inflates individual members as needed. It reconstructs one output ZIP at a time. `splitEpubFile` returns Blobs; `splitEpub` keeps its synchronous Uint8Array API. Packing split downloads reads one output Blob at a time and stores its already compressed EPUB bytes without another deflate pass.
+Split reads one resource at a time and reconstructs one volume at a time. Asynchronous split supports cancellation between batches of entries. The browser keeps output Blobs available for download. Both CLIs write volumes to temporary files and publish each complete result. The Node CLI sends ZIP chunks directly to the file writer. Python reads only the resources needed for each operation with the standard library.
 
 ## ZIP implementation and memory limits
 
-The application uses **one ZIP dependency: fflate**. Its `Zip`, `ZipDeflate` and `ZipPassThrough` APIs compress or store each incoming member and retain output chunks rather than all decoded entries. The `mimetype` member is first, uncompressed and has no extra field. Common compressed images and WOFF2 are stored; text and other resources use deflate.
+The application uses fflate for Deflate and ZIP output. The reader indexes input ZIP entries without inflating them. The first output member is the uncompressed `mimetype` file with no extra field. Common compressed images and WOFF2 are stored, and text and other resources use Deflate. Already compressed EPUBs in a split-results ZIP are also stored.
 
-A private executable comparison evaluated zip.js `BlobReader`, `ZipReader`, compressed pass-through and `ZipWriter`. The prototype retained unchanged PNG/JPEG entries' compression method, CRC32 and original size, rewrote XHTML/CSS, and produced an EPUBCheck-valid file. On the tested image workload its pass-through pipeline had higher elapsed cost than fflate repackaging. It would also require a second path for the existing synchronous API. Those results did not justify adding it to the shipped runtime. Private experiment scripts and measurements are excluded from Git.
+The reader can handle ZIP64 offsets. fflate output uses classic ZIP limits. The browser still needs Blob backing storage for files it offers for download, and an individual resource is decoded in memory. Node writes output chunks as they are produced and does not accumulate all split volumes.
 
-`ZipPassThrough` in the shipped code stores **uncompressed member data**. It does not reuse original ZIP compressed streams. Reading a member still scans the central directory, and unchanged text is still compressed when the output is written. These are explicit tradeoffs of keeping the current small synchronous ZIP engine.
-
-A source's compressed buffer, the current decoded member, and output chunks still consume memory. A Blob also needs backing storage, and all split output Blobs remain available for download. This reduces the decoded working set; it is **not an end-to-end bounded-memory pipeline**. Very large books remain limited by browser memory. The synchronous API also retains whatever input buffers its caller supplies.
+The current writer stores or compresses the provided member bytes.
 
 ## Paths and document references
 
@@ -60,14 +56,12 @@ The spine determines reading order. EPUB 2 NCX and EPUB 3 navigation are resolve
 
 Output packages are EPUB 3. The collection takes the first volume's language and page progression direction, combines creators and spine attributes, and uses the first declared cover. EPUB 2 cover declarations are normalized to `cover-image`. Each reconstructed volume restores its original OPF location, identifier, title, creators, language, publisher, description, rights, date, subjects, page progression direction and spine `linear`/`properties` attributes.
 
-These fields live in optional `package_metadata` in the existing `epub-merge-tool/v1` record. Resource paths, replacements, reading order and TOC retain their existing meaning. Older records without the field are still readable. Older readers can ignore it. Unknown metadata extensions, package signatures, arbitrary chapter splitting and byte-for-byte ZIP reconstruction are outside the reconstruction contract.
+These fields live in optional `package_metadata` in the existing `epub-merge-tool/v1` record. Optional `reference_edits` supplements the original replacement map with edits by occurrence. Resource paths, reading order and TOC retain their existing meaning. Older records without the field are still readable. Older readers can ignore it. Unknown metadata extensions, package signatures, arbitrary chapter splitting and byte-for-byte ZIP reconstruction are outside the reconstruction contract.
 
-The supported scope is reflowable EPUB 2/3. Encryption/obfuscation, fixed-layout packages and media overlays are rejected with a useful error rather than producing an incomplete package. Filenames with spaces are supported; EPUBCheck reports its expected PKG-010 warning about older reading systems for those deliberately retained paths.
+The supported scope is reflowable EPUB 2/3. Encryption/obfuscation, fixed-layout packages and media overlays are rejected with a useful error rather than producing an incomplete package. Filenames with spaces are supported.
 
-## CLI and release verification
+## CLI and release packaging
 
-Node and the browser share the TypeScript core. Node's merge command opens file-backed Blobs so it can use the same sequential input path. Python retains its standard-library-only implementation and synchronizes correctness and merge-record changes. Interoperability tests run in both directions.
+Node and the browser share the TypeScript core. The Node CLI opens file-backed Blobs for range reads and streams output chunks to disk. The Python CLI uses the standard library and reads the same merge record format.
 
-Vitest checks resource targets, navigation, pooling, binary bytes, metadata and old records. EPUBCheck validates merge and split outputs. Standard samples require zero errors and warnings; the space-name fixture permits only the specific PKG-010 warnings. Playwright checks downloads, real processing cancellation, URL cleanup, preferences, keyboard use, mobile layout, reduced motion and offline Worker processing at the Pages base path.
-
-The manual release-package workflow builds Python wheel/sdist, an installable Node tarball and the Pages web build. Both installed CLIs run merge, split and inspect against generated EPUBs in clean environments. The Node tarball includes TypeScript declarations and only the core's runtime dependencies. Packaging does not publish a GitHub Release or deploy Pages. The existing manual Pages workflow is unchanged.
+The manual release-package workflow builds a Python wheel and source archive, an installable Node tarball, and the Pages web build. The Node tarball includes TypeScript declarations and the core runtime dependencies. Packaging does not publish a GitHub Release or deploy Pages.

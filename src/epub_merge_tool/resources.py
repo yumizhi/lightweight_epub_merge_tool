@@ -78,6 +78,38 @@ def _css(text: str, rewrite) -> str:
     return token.sub(replace, text)
 
 
+def _srcset(value: str, rewrite) -> str:
+    whitespace = "\t\n\f\r "
+    parts = []
+    previous = cursor = 0
+    while cursor < len(value):
+        while cursor < len(value) and value[cursor] in whitespace + ",":
+            cursor += 1
+        start = cursor
+        while cursor < len(value) and value[cursor] not in whitespace:
+            cursor += 1
+        end = cursor
+        while end > start and value[end - 1] == ",":
+            end -= 1
+        if end > start:
+            parts.extend((value[previous:start], rewrite(value[start:end])))
+            previous = end
+        if end != cursor:
+            continue
+        parenthesized = False
+        while cursor < len(value):
+            char = value[cursor]
+            cursor += 1
+            if char == "(":
+                parenthesized = True
+            elif char == ")":
+                parenthesized = False
+            elif char == "," and not parenthesized:
+                break
+    parts.append(value[previous:])
+    return "".join(parts)
+
+
 def rewrite_references(data: bytes, media_type: str, rewrite) -> bytes:
     if media_type == "text/css":
         result = _css(data.decode("utf-8"), rewrite)
@@ -95,7 +127,7 @@ def rewrite_references(data: bytes, media_type: str, rewrite) -> bytes:
         if name in css_attributes:
             result = _css(value, rewrite)
         elif name == "srcset":
-            result = re.sub(r"(^|,\s*)(data:[^\s]+|[^\s,]+)([^,]*)", lambda m: m[1] + rewrite(m[2]) + m[3], value, flags=re.I)
+            result = _srcset(value, rewrite)
         else:
             result = rewrite(value)
         escaped = original if result == value else html.escape(result, quote=True)

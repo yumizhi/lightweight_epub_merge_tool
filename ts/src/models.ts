@@ -22,10 +22,9 @@ export interface PackageMetadata {
   spine?: Array<{ linear?: string; properties?: string }>;
 }
 
-export interface SourceBook {
+export interface BookMetadata {
   version: string;
   basename: string;
-  sha256: string;
   opfPath: string;
   opfDir: string;
   title: string;
@@ -34,8 +33,16 @@ export interface SourceBook {
   manifestItems: ManifestItem[];
   spineIds: string[];
   toc: TocEntry[];
-  itemData: Map<string, Uint8Array>;
   packageMetadata?: PackageMetadata;
+}
+
+export interface BookSummary extends BookMetadata {
+  itemsById: Map<string, ManifestItem>;
+}
+
+export interface SourceBook extends BookMetadata {
+  sha256: string;
+  itemData: Map<string, Uint8Array>;
 }
 
 export interface InputFile {

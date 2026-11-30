@@ -20,10 +20,9 @@ class ManifestItem:
 
 
 @dataclass(frozen=True)
-class SourceBook:
+class BookSummary:
     path: Path
     basename: str
-    sha256: str
     opf_path: str
     opf_dir: str
     title: str
@@ -32,12 +31,15 @@ class SourceBook:
     manifest_items: tuple[ManifestItem, ...]
     spine_ids: tuple[str, ...]
     toc: tuple[TocEntry, ...]
-    item_data: dict[str, bytes] = field(repr=False)
-
     package_metadata: dict = field(default_factory=dict)
+    items_by_id: dict[str, ManifestItem] = field(default_factory=dict, repr=False)
 
     def item_by_id(self, item_id: str) -> ManifestItem:
-        for item in self.manifest_items:
-            if item.item_id == item_id:
-                return item
-        raise KeyError(item_id)
+        return self.items_by_id[item_id]
+
+
+
+@dataclass(frozen=True)
+class SourceBook(BookSummary):
+    sha256: str = ""
+    item_data: dict[str, bytes] = field(default_factory=dict, repr=False)

@@ -127,27 +127,15 @@ node dist-ts/src/cli.js inspect collection.epub
 
 Install the prepared Node package with `npm install -g ./epub-toolkit-node-1.2.0.tgz`, then run `epub-toolkit merge`, `epub-toolkit split`, or `epub-toolkit inspect` with the same arguments shown above. To prepare it locally, run `npm run package:node`.
 
-The core exports `mergeEpubs`, `splitEpub`, `inspectEpub`, `readSourceBook`, and `readBookSummary`. `mergeEpubFiles(name, [{name, file: Blob}], mergeOptions, {onProgress, signal})` and `splitEpubFile(blob, {onProgress, signal})` provide asynchronous Blob inputs/outputs and optional progress/cancellation controls. Both paths share the same resource rules. The existing synchronous APIs use `Uint8Array` and remain available in Node and the browser. The Python implementation retains its standard-library-only installation, and interoperability tests cover merge/split in both directions.
+The core exports `mergeEpubs`, `splitEpub`, `inspectEpub`, `readSourceBook`, `readBookSummary`, and `inspectEpubFile`. `mergeEpubFiles(name, [{name, file: Blob}], mergeOptions, {onProgress, signal})` and `splitEpubFile(blob, {onProgress, signal})` provide asynchronous Blob inputs/outputs and optional progress/cancellation controls. Both paths share the same resource rules. The existing synchronous APIs use `Uint8Array` and remain available in Node and the browser. The Python CLI uses only the standard library. Books merged in either CLI can be split by the other.
 
 ## Development checks
 
 ```sh
-npm run verify                         # Types, core/CLI tests, and both builds
-npx playwright install chromium        # One-time browser setup
-npm run test:e2e                        # Production UI, Downloads, Pages path, offline Worker
+npm run verify
 ```
 
-Tests generate small EPUBs at runtime. To include output validation with [EPUBCheck](https://github.com/w3c/epubcheck):
-
-```sh
-EPUBCHECK_JAR=/path/to/epubcheck.jar npm test
-```
-
-CI runs this validation for EPUB 2/3 merge and split outputs, plus Python interoperability and browser tests. Inspect provides a structural overview; EPUBCheck provides specification validation.
-
-The manual **Build release packages** workflow produces a Python wheel, source archive, installable Node tarball, and static web build as downloadable artifacts. It installs both CLIs in clean environments and runs merge, split and inspect. Packaging does not publish a release or deploy a site.
-
-To refresh the real workflow recording, install Playwright’s Chromium and FFmpeg with `npx playwright install chromium ffmpeg`, then run `RECORD_DEMO=1 npx playwright test demo.spec.ts` after building the Pages app. The generated WebM is saved in the test output directory. The README GIF is an extract of that recording.
+This checks the TypeScript types and builds the Node CLI and web application. The manual **Build release packages** workflow produces a Python wheel, source archive, installable Node tarball, and static web build as downloadable artifacts. Packaging does not publish a release or deploy a site.
 
 See [architecture and design decisions](docs/architecture.md) for resource mapping, workspace state, memory use, and task cancellation.
 

@@ -9,3 +9,9 @@ __pycache__/
 .venv/
 build/
 dist/
+
+/tests/
+/playwright.config.ts
+/vitest.config.ts
+/scripts/benchmark-epub.mjs
+/scripts/check-release.py
