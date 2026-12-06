@@ -134,6 +134,7 @@ export function useWorkspace(copy: Copy) {
     files: File[],
     target: Mode = mode,
     inspectResult = false,
+    replaceId?: string,
   ) {
     if (taskRef.current || !files.length) return;
     if (files.some((f) => !f.name.toLowerCase().endsWith(".epub"))) {
@@ -151,7 +152,7 @@ export function useWorkspace(copy: Copy) {
     }));
     update(target, (s) => ({
       ...invalidated(s),
-      books: target === "merge" ? [...s.books, ...records] : records,
+      books: target !== "merge" ? records : replaceId ? s.books.flatMap(b => b.id === replaceId ? records : [b]) : [...s.books, ...records],
     }));
     const current = begin(target, "reading");
     for (let index = 0; index < records.length; index++) {

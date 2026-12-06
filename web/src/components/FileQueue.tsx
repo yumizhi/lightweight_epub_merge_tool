@@ -27,6 +27,8 @@ type Props = {
   books: BookFile[];
   merge: boolean;
   locked: boolean;
+  split: boolean;
+  onReplace: (id: string, file: File) => void;
   copy: Copy;
   onMove: (index: number, direction: number) => void;
   onReorder: (from: number, to: number) => void;
@@ -40,6 +42,8 @@ function BookRow({
   count,
   merge,
   locked,
+  split,
+  onReplace,
   sorting,
   copy,
   onMove,
@@ -51,6 +55,7 @@ function BookRow({
   sorting: boolean;
 }) {
   const reduced = useReducedMotion();
+  const unsupported = split && book.status === "ready" && !book.summary?.tool_generated;
   const { ref, handleRef, isDragSource, isDropTarget, isDropping } =
     useSortable({
       id: book.id,
@@ -60,7 +65,7 @@ function BookRow({
     });
   return (
     <motion.div
-      ref={ref}
+      ref={merge ? ref : undefined}
       layout={reduced || sorting || isDropping ? false : "position"}
       transition={{ layout: MOTION.spring }}
       className={`sortable-book ${isDragSource ? "lifted" : ""} ${isDropTarget && !isDragSource ? "drop-target" : ""}`}
@@ -123,16 +128,28 @@ function BookRow({
                 </>
               ) : (
                 <>
-                  <Check />
-                  {copy.ready}
+                  {unsupported ? <CircleAlert /> : <Check />}
+                  {unsupported ? copy.cannotSplit : copy.ready}
                 </>
               )}
             </span>
           </div>
           {book.error && (
-            <p className="file-error" role="alert">
-              {book.error}
-            </p>
+            <div className="file-error">
+              <p role="alert">{copy.readProblem}</p>
+              <label className="replace-file">
+                {copy.replaceFile}
+                <input className="sr-only" type="file" accept=".epub,application/epub+zip"
+                  disabled={locked}
+                  onChange={event => {
+                    const file = event.target.files?.[0];
+                    if (file) onReplace(book.id, file);
+                    event.target.value = "";
+                  }}
+                />
+              </label>
+              <details><summary>{copy.technicalDetails}</summary>{book.error}</details>
+            </div>
           )}
         </div>
         <div className="book-actions">
@@ -176,6 +193,8 @@ export function FileQueue({
   books,
   merge,
   locked,
+  split,
+  onReplace,
   copy,
   onMove,
   onReorder,
@@ -260,6 +279,8 @@ export function FileQueue({
                 index={index}
                 count={books.length}
                 merge={merge}
+                split={split}
+                onReplace={onReplace}
                 locked={locked}
                 sorting={dragging}
                 copy={copy}

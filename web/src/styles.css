@@ -1080,3 +1080,8 @@ summary:focus-visible {
     opacity: 1;
   }
 }
+
+.drop-touch,.queue-output-link{display:none}
+.replace-file{display:inline-flex;align-items:center;min-height:44px;text-decoration:underline;cursor:pointer}
+.replace-file:focus-within{outline:2px solid currentColor;outline-offset:2px}
+@media(max-width:640px),(pointer:coarse){.drop-touch,.queue-output-link{display:inline}.drop-desktop{display:none}.queue-output-link{text-decoration:underline;align-self:start}}

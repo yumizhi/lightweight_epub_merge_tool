@@ -88,7 +88,7 @@ export function SourcePicker({ w, copy }: { w: Workspace; copy: Copy }) {
         >
           <motion.span className="drop-icon" layout={reduced ? false : "position"} aria-hidden><Upload size={20} /></motion.span>
           <motion.div layout={reduced ? false : "position"}>
-            <h2>{merge ? copy.drop : copy.dropOne}</h2>
+            <h2><span className="drop-desktop">{merge ? copy.drop : copy.dropOne}</span><span className="drop-touch">{merge ? copy.browse : copy.browseOne}</span></h2>
             <p>{copy.dropHint}</p>
           </motion.div>
           <MotionButton
@@ -100,10 +100,13 @@ export function SourcePicker({ w, copy }: { w: Workspace; copy: Copy }) {
             {w.books.length && merge ? copy.add : merge ? copy.browse : copy.browseOne}
           </MotionButton>
         </motion.div>
+        {merge && w.books.length>0 && <a className="queue-output-link" href="#output-name">{copy.jumpOutput} ↓</a>}
         <AnimatePresence initial={false} mode="popLayout">
           {!!w.books.length && (
             <motion.div key={w.mode} layout={reduced ? false : "position"} initial={{ opacity: reduced ? 1 : 0, y: reduced ? 0 : 4 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: reduced ? 0 : -4 }} transition={{ duration: reduced ? 0 : MOTION.exit }}>
               <FileQueue
+                split={w.mode === "split"}
+                onReplace={(id, file) => void w.add([file], w.mode, false, id)}
                 books={w.books}
                 merge={merge}
                 locked={w.locked}
@@ -353,7 +356,16 @@ export function SplitDetails({ w, copy }: { w: Workspace; copy: Copy }) {
           ) : (
             <Alert className="split-notice">
               <CircleAlert className="h-4 w-4" />
-              <AlertDescription>{copy.notSplittable}</AlertDescription>
+              <AlertDescription>
+                <p>{copy.notSplittable}</p>
+                <Button type="button" variant="outline" disabled={w.locked} onClick={() => {
+                  const file = w.books[0]?.file;
+                  if (file) {
+                    w.changeMode("inspect");
+                    void w.add([file], "inspect", true);
+                  }
+                }}>{copy.inspectSource}</Button>
+              </AlertDescription>
             </Alert>
           ))}
         <ActionArea w={w} copy={copy} />
