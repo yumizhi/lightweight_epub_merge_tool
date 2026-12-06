@@ -1,4 +1,4 @@
-import { forwardRef } from "react";
+import { forwardRef, Fragment } from "react";
 import { AnimatePresence, motion, useIsPresent, useReducedMotion } from "motion/react";
 import { TabsContent } from "./ui/tabs";
 import { Card, CardContent } from "./ui/card";
@@ -43,10 +43,14 @@ export function WorkspaceStage({ w, copy }: { w: Workspace; copy: Copy }) {
     <TabsContent forceMount value={w.mode} className="workspace-content">
       <motion.div className={`workspace-stage${compact ? " compact-stage" : ""}`} layout={!reduced} style={{ originY: 0 }}>
         <motion.div className={`workspace-grid${columns ? " merge-columns" : " single-workspace"}${w.mode === "split" ? " split-workspace" : ""}`} layout={reduced ? false : "position"} style={{ originY: 0 }}>
-          <SourcePicker w={w} copy={copy} />
-          <AnimatePresence initial={false} mode="popLayout">
-            {!!w.books.length && <WorkspaceDetails key={w.mode} w={w} copy={copy} />}
-          </AnimatePresence>
+          {/* Each tab owns its queue. Keep the stage geometry, discard exit
+              snapshots of files belonging to the previous task. */}
+          <Fragment key={w.mode}>
+            <SourcePicker w={w} copy={copy} />
+            <AnimatePresence initial={false} mode="popLayout">
+              {!!w.books.length && <WorkspaceDetails key="details" w={w} copy={copy} />}
+            </AnimatePresence>
+          </Fragment>
         </motion.div>
       </motion.div>
     </TabsContent>
